@@ -1,0 +1,158 @@
+#!/bin/bash
+# ---
+# Automatically generate source-based test coverage reports.
+#
+# Builds Cargo tests instrumented with LLVM profiling data and outputs two files
+# in the current directory:
+# - coverage-report.txt, a plaintext coverage report
+# - coverage.html, a source code listing with untested code highlighted red
+#
+# ---
+# Copyright © 2021 Cormac O'Brien
+#
+# Permission to use, copy, modify, and/or distribute this software for any
+# purpose with or without fee is hereby granted, provided that the above
+# copyright notice and this permission notice appear in all copies.
+#
+# THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+# REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+# AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+# INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+# LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+# OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+# PERFORMANCE OF THIS SOFTWARE.
+
+set -uo pipefail
+
+KEEP_ARTIFACTS=0
+case "${1:-}" in
+  "") ;;
+  --keep-artifacts|--persist) KEEP_ARTIFACTS=1 ;;
+  -h|--help)
+    echo "Usage: rust-coverage [--keep-artifacts|--persist]"
+    exit 0
+    ;;
+  *)
+    echo "Unknown option: $1" >&2
+    echo "Usage: rust-coverage [--keep-artifacts|--persist]" >&2
+    exit 2
+    ;;
+esac
+
+error() {
+  exit "$1"
+}
+
+trap 'error $?' ERR
+
+# make sure the nightly toolchain is installed
+cargo +nightly >/dev/null
+
+cmd_exists () {
+  if hash "$1"; then
+    return 0
+  else
+    echo "$1 not found. $2"
+    return 1
+  fi
+}
+
+cmd_exists rustfilt "Install with \`cargo install rustfilt\`."
+
+if [[ "$KEEP_ARTIFACTS" -eq 0 ]]; then
+  rm -f coverage-report.txt coverage.html test-coverage.profdata
+fi
+
+terminal_width() {
+  local width="${COLUMNS:-}"
+  if [[ ! "$width" =~ ^[0-9]+$ ]]; then
+    width=$(tput cols 2>/dev/null || true)
+  fi
+  if [[ ! "$width" =~ ^[0-9]+$ || "$width" -lt 1 ]]; then
+    width=120
+  fi
+  printf '%s' "$width"
+}
+
+format_coverage_report() {
+  local width separator
+  width=$(terminal_width)
+  separator=$(printf '%*s' "$width" '' | tr ' ' '-')
+  awk -v separator="$separator" '/^-+$/{print separator; next} {print}'
+}
+
+HOST=$(rustc +nightly -vV | sed -n 's/^host: //p')
+LLVM_BIN="$(rustc +nightly --print sysroot)/lib/rustlib/${HOST}/bin"
+if [[ ! -x "$LLVM_BIN/llvm-profdata" || ! -x "$LLVM_BIN/llvm-cov" ]]; then
+  echo "Nightly LLVM tools not found. Install with \`rustup component add llvm-tools-preview --toolchain nightly\`."
+  exit 1
+fi
+
+WORKSPACE_ROOT=$(pwd -P)
+WORKSPACE_REL=${WORKSPACE_ROOT#"$HOME"/}
+WORK_DIR=$(mktemp -d)
+
+if [[ ! "$WORK_DIR" || ! -d "$WORK_DIR" ]]; then
+  echo "Failed to create tempdir."
+  exit 1
+fi
+
+cleanup() {
+  rm -rf "$WORK_DIR"
+}
+
+trap cleanup EXIT
+
+PROFDATA="${WORK_DIR}/test-coverage.profdata"
+REPORT_FILE="${WORK_DIR}/coverage-report.txt"
+HTML_FILE="${WORK_DIR}/coverage.html"
+
+export LLVM_PROFILE_FILE="${WORK_DIR}/%m.profraw"
+export RUSTFLAGS="-Cinstrument-coverage"
+
+# run tests to generate .profraw files
+cargo +nightly test --workspace --tests >/dev/null
+# merge .profraw files into .profdata
+"$LLVM_BIN/llvm-profdata" merge --sparse "${WORK_DIR}"/* -o "$PROFDATA"
+
+# generate one -object argument per target
+object_args=()
+while IFS= read -r line; do
+  object_args+=( "-object" )
+  object_args+=( "$line" )
+done < <(
+  cargo +nightly test --workspace --quiet --tests --no-run --message-format=json |
+    jq -r "select(.profile.test == true) | .filenames[]" |
+    grep -v dSYM - \
+      )
+
+# output coverage summary
+"$LLVM_BIN/llvm-cov" report \
+  "${object_args[@]}" \
+  -Xdemangler=rustfilt \
+  --instr-profile="$PROFDATA" \
+  --compilation-dir="$WORKSPACE_ROOT" \
+  --path-equivalence="$WORKSPACE_REL,." \
+  --show-region-summary=false \
+  --show-branch-summary=false \
+  --ignore-filename-regex='(\.cargo|\.rustup|rustlib/src/rust/library|(^|/)(tests?|integration\.e2e)(/|$))' |
+  sed "s|${WORKSPACE_REL}/|./|g" |
+  format_coverage_report > "$REPORT_FILE"
+cat "$REPORT_FILE"
+
+# output annotated source
+"$LLVM_BIN/llvm-cov" show \
+  "${object_args[@]}" \
+  -Xdemangler=rustfilt \
+  --format=html \
+  --instr-profile="$PROFDATA" \
+  --compilation-dir="$WORKSPACE_ROOT" \
+  --path-equivalence="$WORKSPACE_REL,." \
+  --ignore-filename-regex='(\.cargo|\.rustup|rustlib/src/rust/library|(^|/)(tests?|integration\.e2e)(/|$))' |
+  sed "s|${WORKSPACE_REL}/|./|g" > "$HTML_FILE"
+
+if [[ "$KEEP_ARTIFACTS" -eq 1 ]]; then
+  cp "$PROFDATA" test-coverage.profdata
+  cp "$REPORT_FILE" coverage-report.txt
+  cp "$HTML_FILE" coverage.html
+fi
